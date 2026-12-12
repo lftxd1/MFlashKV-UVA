@@ -69,7 +69,7 @@ def resolve_defaults(args):
     import torch
 
     if args.max_model_len is None:
-        args.max_model_len = 262144 if args.backend == "mflash_uva" else 1048576
+        args.max_model_len = 1048576
 
     if args.gpu_mem_util is None:
         if args.backend == "mflash_uva":
@@ -98,6 +98,8 @@ def install_mflash_plugin_if_needed(args):
         router_ckpt=str(ckpt),
         max_seq_len=args.max_model_len,
         lookahead_k=args.lookahead_k,
+        kv_dtype=args.kv_dtype,
+        engram_fp8=not args.no_engram_fp8,
     )
 
 
@@ -256,7 +258,11 @@ def main():
                     help="mflash_uva (default: 21.2 GB VRAM, 150+ tok/s) or hisparse (48 GB VRAM, 100+ tok/s)")
     ap.add_argument("--router-ckpt", default=str(REPO_ROOT / "checkpoints/qwen4_35b_s1/qwen4_router.pth"),
                     help="Path to trained 47.4 MB qwen4_router.pth (used by --backend mflash_uva)")
-    ap.add_argument("--lookahead-k", type=int, default=32, help="Top-K lookahead blocks per layer (default 32)")
+    ap.add_argument("--lookahead-k", type=int, default=32, help="Top-K predicted blocks per layer (default 32)")
+    ap.add_argument("--kv-dtype", choices=["int8", "bf16"], default="int8",
+                    help="Cold KV pool storage dtype in CPU Pinned RAM (default: int8, 10.74 GB @ 1M; bf16 = 21.48 GB @ 1M)")
+    ap.add_argument("--no-engram-fp8", action="store_true",
+                    help="Disable online FP8 quantization of Engram tables (keeps 40.96 GB BF16 instead of 20.48 GB FP8)")
     ap.add_argument("--view-dir", default=None, help="Optional path for zero-copy vLLM view (default: <model>-vllm-view)")
     ap.add_argument("--mode", choices=["serve", "chat", "bench"], default="serve")
     ap.add_argument("--host-pool-gib", type=float, default=24.0, help="[hisparse only] Pinned host RAM in GiB")

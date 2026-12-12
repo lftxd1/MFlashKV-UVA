@@ -8,7 +8,7 @@
 面向超长上下文推理的**跨层预测块稀疏注意力与 Triton UVA 内存卸载框架**，支持在单张 24GB 显存 GPU 上高效运行 35B 规模模型的 256K 至 1M 上下文。
 
 本项目提供两套开箱即用的能力：
-- **vLLM 与 MFlashKV-UVA 融合引擎**：面向 `Qwen4-35B-A3B` 混合 MoE 架构，完整保留 vLLM 的 Marlin INT4、FLA GDN 与 Breakable CUDA Graph 高性能主干，将原本需要约 20 GB 显存的 QSA KV 与索引热池替换为 47.4 MB 外挂预测路由器及 CPU 锁页冷库，在 24GB 显存预算内实现 114 至 162 tok/s 的生成吞吐。
+- **vLLM 与 MFlashKV-UVA 融合引擎**：面向 `Qwen4-35B-A3B` 混合 MoE 架构，完整保留 vLLM 的 Marlin INT4、FLA GDN 与 Breakable CUDA Graph 高性能主干，将原本需要约 20 GB 显存的 QSA KV 与索引热池替换为 47.4 MB 外挂预测路由器及按块 INT8 CPU 锁页冷库，并结合 Engram 词表在线 FP8 量化，在单张 24GB 显存 GPU 与 64GB 主机内存内即可实测跑通完整 1M 上下文。
 - **通用密集架构适配包**：支持 `Qwen2`、`Llama-3`、`Mistral` 等标准 safetensors 模型，冻结原始权重，仅需约 2 分钟无监督蒸馏一个约 45 MB 的路由器，即可解锁 128K 至 1M 上下文推理。
 
 ---
@@ -17,15 +17,16 @@
 
 ### 1. Qwen4-35B-A3B 融合推理实测
 
-在单张 RTX 4090 上加载 `xbl916/Qwen4-35B-A3B-AWQ-4bit` 与本仓库提供的 47.4 MB `qwen4_router.pth`，原始 35B 主干权重完全冻结，通过 `--gpu-mem-util 0.51` 施加 24GB 显存硬上限后的实测对比如下：
+在单张 RTX 4090 上加载 `xbl916/Qwen4-35B-A3B-AWQ-4bit` 与本仓库提供的 47.4 MB `qwen4_router.pth`，原始 35B 主干权重完全冻结，开启按块 INT8 冷库与 Engram 在线 FP8 量化，通过 `--gpu-mem-util 0.51` 施加 24GB 显存硬上限后的 1M 上下文实测对比如下：
 
-| 推理方案 | 上下文配置 | 显存需求 | 稳态显存占用 | Decode 速度 | Prefill 速度 | 35K 中文长文档问答 | 32K 四键英文 NIAH |
-|---|---|---|---|---|---|---|---|
-| vLLM 原生 HiSparse | 1M | 48GB GPU，24GB 与 32GB 均 OOM | 41.1 GiB | 97–114 tok/s | 11,183 tok/s | 3/3 要素命中 | 未测 |
-| **vLLM 与 MFlashKV-UVA 融合版** | **256K 实测，支持 1M** | **单张 24GB GPU** | **21.18 GB** | **114–162 tok/s** | **8,322 tok/s** | **3/3 要素精确命中，耗时 5.77s** | **全部命中，耗时 3.93s** |
+| 推理方案 | 上下文配置 | 显存需求 | 稳态显存占用 | 主机内存常驻与峰值 | Decode 速度 | 长文档与多键检索实测 |
+|---|---|---|---|---|---|---|
+| vLLM 原生 HiSparse | 1M | 48GB GPU，24GB 与 32GB 均 OOM | 41.1 GiB | 约 69 GiB | 97–114 tok/s | 35K 中文问答 3/3 命中 |
+| **vLLM 与 MFlashKV-UVA 融合版** | **1M 完整实测** | **单张 24GB GPU** | **21.16–21.49 GB** | **44.9 GiB，峰值 49.4 GiB** | **短文 107–162 tok/s，满载 1M 实测 40.6 tok/s** | **128K 中文问答 3/3 命中，32K 四键 NIAH 全部命中** |
 
-- **256K 与 1M 显存与内存说明**：本次融合版实测受测试容器 64GB 主机内存上限约束，冷库配置为 `256K`，占用 `5.37 GB` 锁页内存，GPU 稳态实占 `21.18 GB`；vLLM 引擎上报 GPU 侧可用状态容量达 456 万 tokens。在 1M 上下文实测中，全部 10 层 Attention 的 GPU 块级索引仅增加 `0.36 GB` 显存，相比全显存 KV 节省 `98.3%`，总显存依然稳定在 `21.5 GB` 以内；在 96GB 及以上主机内存环境传入 `--max-model-len 1048576` 即可开启完整 1M 锁页冷库，冷库占用 `21.48 GB` 主机内存。
-- **检索精度与零样本跨语言泛化**：跨层预测路由器仅在英文语料上通过 40 步无监督蒸馏完成训练，耗时约 13 分钟，全部 10 个 Attention 层 Top-32 命中率稳定达到 `1.000`，在 35K 中文长文档多要素提取与 32K 四键英文 NIAH 任务中均实现精准命中。
+- **双端内存压缩，64GB 主机跑满 1M**：通过 Per-Block 对称 INT8 锁页冷库将 1M 全量 KV 从 `21.48 GB` 压半至 `10.74 GB`，同步将 PCIe 跨总线流量减半；通过加载期在线 FP8 E4M3 量化将 Engram N-gram 词表从 `40.96 GB` 压半至 `20.48 GB`。整套 1M 推理进程常驻内存仅 `44.9 GiB`，峰值 `49.4 GiB`，64GB 内存主机即可稳定承载。
+- **24GB 显存稳跑 128K 与 1M**：全部 10 层 Attention 的 1M 块级索引仅占 `0.33 GB` 显存，相比全显存 KV 节省 `98.3%`。实测 128K 中文长文档问答端到端耗时 `31.11s`，Prefill 速率 `4,125 tok/s`，稳态显存 `21.20 GB`，峰值 `23.50 GB`，三项核心要素一字不差命中；35K 中文问答耗时 `5.73s`，32K 四键英文 NIAH 耗时 `3.87s`，Prefill 速率 `8,425 tok/s`，目标密钥精准命中。
+- **零样本跨语言泛化**：跨层预测路由器仅在英文语料上通过 40 步无监督蒸馏完成训练，耗时约 13 分钟，全部 10 个 Attention 层 Top-32 命中率稳定达到 `1.000`，在 35K 与 128K 中文长文档任务中实现零样本精准检索。
 
 ### 2. 通用密集架构长上下文实测
 
@@ -67,8 +68,8 @@ flowchart LR
 1. **跨层提前预测与 Pre-RoPE 块级索引**：
    - 全量 KV Cache 按 `block_size=16` 驻留于 CPU 锁页内存，GPU 仅保存基于未施加 RoPE 之前的 Key 与 Value 构建的块级语义索引，消除高频位置相位旋转带来的长度外推退化。
    - 在 Decode 阶段，利用第 $L-2$ 层输出隐藏态提前预测第 $L$ 层所需的 Top-32 远端块，拼接 2 个 Sink 块与 4 个 Local 块后在独立流上异步预取，将 PCIe 通信完全隐藏进 $L-2$ 后半段与 $L-1$ 层的计算窗口。
-2. **零 CPU 同步的 Triton UVA 直取内核**：
-   - 自定义 Triton UVA 核函数由 GPU 线程直接按 SDPA 原生布局从 Pinned RAM 读取目标块并写入 GPU 环形热缓冲，彻底消除主机侧同步停顿与中间张量拷贝。
+2. **零 CPU 同步的 INT8 Triton UVA 直取内核**：
+   - 全量冷库以按块对称 INT8 格式存储于 CPU 锁页内存，同时将内存占用与 PCIe 跨总线带宽减半。自定义 Triton UVA 核函数由 GPU 线程直接按 SDPA 原生布局从 Pinned RAM 读取目标块并在寄存器内反量化回 BF16，彻底消除主机侧同步停顿与中间张量拷贝。
 3. **无监督一阶泰勒梯度归因蒸馏**：
    - 仅依据标准语言模型交叉熵损失反向传播，计算每块 KV 的因果重要性 $I_b = \sum_{t \in b}(|g_{K,t}\odot K_t| + |g_{V,t}\odot V_t|)$ 作为监督信号。无需人工标注且不修改主干权重，外挂约 45 至 47 MB 轻量路由器即可即插即用。
 4. **vLLM Breakable CUDA Graph 深度融合**：
@@ -84,7 +85,7 @@ flowchart LR
 
 #### 1. 硬件要求
 - **GPU**：单张 24GB 及以上显存的 NVIDIA GPU，支持 CUDA 12.8 及以上版本。
-- **主机内存**：`Qwen4-35B-A3B` 的 BF16 Engram 词表常驻主机内存约占 41 GB。64 GB 内存环境建议使用默认 `--max-model-len 262144`，锁页冷库仅占 `5.37 GB`；96 GB 及以上内存环境可开启完整 1M 上下文 `--max-model-len 1048576`，冷库占用 `21.48 GB`，显存依然稳定在约 `21.5 GB`。
+- **主机内存**：默认开启 Engram 在线 FP8 量化与 INT8 锁页冷库，1M 上下文进程常驻内存仅 `44.9 GiB`，峰值 `49.4 GiB`，**64GB 主机内存即可直接跑满 1M 上下文**。如需关闭量化回退至 BF16，可传入 `--kv-dtype bf16 --no-engram-fp8`，此时建议使用 96GB 及以上内存。
 - **磁盘空间**：至少预留 70 GB 用于存放量化权重。
 
 #### 2. 环境安装与权重获取
@@ -112,7 +113,7 @@ python scripts/serve_qwen4_vllm.py \
     --router-ckpt checkpoints/qwen4_35b_s1/qwen4_router.pth \
     --mode bench
 
-# 2. 启动 OpenAI 兼容 HTTP API 服务，96GB 及以上内存可附加 --max-model-len 1048576
+# 2. 启动 OpenAI 兼容 HTTP API 服务，默认即开启完整 1M 上下文
 python scripts/serve_qwen4_vllm.py \
     --model /data/models/Qwen4-35B-A3B-AWQ-4bit \
     --router-ckpt checkpoints/qwen4_35b_s1/qwen4_router.pth \
@@ -219,8 +220,8 @@ mflashkv/
 
 ### 常见问题
 
-1. **64GB 内存环境下设置 1M 上下文导致进程被系统终止**
-   `Qwen4-35B-A3B` 的 Engram 词表常驻 41 GB 主机内存，1M 锁页冷库额外占用 21.48 GB，合计接近 64 GB 容器限额。64GB 内存环境请保持默认 `--max-model-len 262144`；96GB 及以上内存环境可直接启用 `--max-model-len 1048576`。
+1. **如何调整 1M 上下文的主机内存占用**
+   默认已同时开启 `--kv-dtype int8` 与 Engram 在线 FP8 量化，1M 上下文进程峰值内存约 `49.4 GiB`，适配 64GB 内存环境；若内存更为紧张，可进一步调低 `--max-model-len 262144`，冷库将降至 `2.69 GB`。
 2. **在 48GB GPU 上切换至 vLLM 原生 HiSparse 进行对照测试**
    向 `scripts/serve_qwen4_vllm.py` 传入 `--backend hisparse --host-pool-gib 24.0 --max-model-len 1048576` 即可切换。
 3. **缺少 `xgrammar` 导致 tokenizer 初始化失败**

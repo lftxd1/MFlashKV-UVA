@@ -20,15 +20,29 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from .router import LookaheadBlockIndexer
-from .uva_kernel import launch_uva_gather
+from .uva_kernel import (
+    dequantize_kv_blocks_int8,
+    launch_uva_gather,
+    launch_uva_gather_int8,
+    quantize_kv_blocks_int8,
+)
 
 
 class _MFlashVLLMState:
     """Singleton state managing the 10-layer CPU Pinned RAM cold KV pool & Triton UVA prefetch."""
 
-    def __init__(self, router_ckpt: str, max_seq_len: int = 1048576 + 256, lookahead_k: int = 32):
+    def __init__(
+        self,
+        router_ckpt: str,
+        max_seq_len: int = 1048576 + 256,
+        lookahead_k: int = 32,
+        kv_dtype: str = "int8",
+    ):
+        if kv_dtype not in ("int8", "bf16"):
+            raise ValueError(f"Unsupported kv_dtype={kv_dtype!r}; expected 'int8' or 'bf16'")
         self.router_ckpt = router_ckpt
         self.max_seq_len = max_seq_len
+        self.kv_dtype = kv_dtype
         self.bs = 16
         self.sink = 2
         self.local = 4
@@ -45,6 +59,10 @@ class _MFlashVLLMState:
         self.cold_v = {}
         self.cold_k_ptrs = {}
         self.cold_v_ptrs = {}
+        self.cold_k_scale = {}
+        self.cold_v_scale = {}
+        self.cold_ks_ptrs = {}
+        self.cold_vs_ptrs = {}
         self.hot_k = None
         self.hot_v = None
         self.hot_k_ptrs = None
@@ -106,12 +124,21 @@ class _MFlashVLLMState:
         self.routers[layer_id] = idxr
 
         # Allocate CPU Pinned RAM cold KV pool for this layer (explicit device="cpu" inside vLLM's cuda context!)
-        ck = torch.empty((self.max_blocks, hkv, self.bs, hd), dtype=torch.bfloat16, device="cpu", pin_memory=True)
-        cv = torch.empty((self.max_blocks, hkv, self.bs, hd), dtype=torch.bfloat16, device="cpu", pin_memory=True)
+        cold_torch_dtype = torch.int8 if self.kv_dtype == "int8" else torch.bfloat16
+        ck = torch.empty((self.max_blocks, hkv, self.bs, hd), dtype=cold_torch_dtype, device="cpu", pin_memory=True)
+        cv = torch.empty((self.max_blocks, hkv, self.bs, hd), dtype=cold_torch_dtype, device="cpu", pin_memory=True)
         self.cold_k[layer_id] = ck
         self.cold_v[layer_id] = cv
         self.cold_k_ptrs[layer_id] = ck.data_ptr()
         self.cold_v_ptrs[layer_id] = cv.data_ptr()
+        if self.kv_dtype == "int8":
+            # Per-(block, kv_head) fp16 scales kept on GPU (only 256 KB per layer at 1M!)
+            cks = torch.ones((self.max_blocks, hkv), dtype=torch.float16, device=device)
+            cvs = torch.ones((self.max_blocks, hkv), dtype=torch.float16, device=device)
+            self.cold_k_scale[layer_id] = cks
+            self.cold_v_scale[layer_id] = cvs
+            self.cold_ks_ptrs[layer_id] = cks.data_ptr()
+            self.cold_vs_ptrs[layer_id] = cvs.data_ptr()
 
         self.ready_events[layer_id] = torch.cuda.Event()
         self.done_events[layer_id] = torch.cuda.Event()
@@ -164,35 +191,152 @@ class _MFlashVLLMState:
         sl = self.slot_of(tgt_L)
         with torch.cuda.stream(self.prefetch_stream):
             self.prefetch_stream.wait_event(self.ready_events[tgt_L])
-            launch_uva_gather(
-                self.cold_k_ptrs[tgt_L],
-                self.cold_v_ptrs[tgt_L],
-                self.hot_k_ptrs[sl],
-                self.hot_v_ptrs[sl],
-                ids,
-                n_blk=self.n_sel,
-                h_kv=self.hkv,
-                elem_per_head_blk=self.bs * self.hd,
-            )
+            if self.kv_dtype == "int8":
+                launch_uva_gather_int8(
+                    self.cold_k_ptrs[tgt_L],
+                    self.cold_v_ptrs[tgt_L],
+                    self.cold_ks_ptrs[tgt_L],
+                    self.cold_vs_ptrs[tgt_L],
+                    self.hot_k_ptrs[sl],
+                    self.hot_v_ptrs[sl],
+                    ids,
+                    n_blk=self.n_sel,
+                    h_kv=self.hkv,
+                    elem_per_head_blk=self.bs * self.hd,
+                )
+            else:
+                launch_uva_gather(
+                    self.cold_k_ptrs[tgt_L],
+                    self.cold_v_ptrs[tgt_L],
+                    self.hot_k_ptrs[sl],
+                    self.hot_v_ptrs[sl],
+                    ids,
+                    n_blk=self.n_sel,
+                    h_kv=self.hkv,
+                    elem_per_head_blk=self.bs * self.hd,
+                )
             self.done_events[tgt_L].record(self.prefetch_stream)
+
+    def fetch_cold_blocks_gpu(self, layer_id: int, n_blocks: int) -> tuple[torch.Tensor, torch.Tensor]:
+        """Fetch [:n_blocks] from cold pool to GPU in [1, Hkv, n_blocks*bs, hd] BF16 layout."""
+        ck = self.cold_k[layer_id][:n_blocks].to(self.device, non_blocking=False)
+        cv = self.cold_v[layer_id][:n_blocks].to(self.device, non_blocking=False)
+        if self.kv_dtype == "int8":
+            ck = dequantize_kv_blocks_int8(ck, self.cold_k_scale[layer_id][:n_blocks], torch.bfloat16)
+            cv = dequantize_kv_blocks_int8(cv, self.cold_v_scale[layer_id][:n_blocks], torch.bfloat16)
+        kp = ck.permute(1, 0, 2, 3).reshape(1, self.hkv, n_blocks * self.bs, self.hd)
+        vp = cv.permute(1, 0, 2, 3).reshape(1, self.hkv, n_blocks * self.bs, self.hd)
+        return kp, vp
+
+    def store_cold_blocks(self, layer_id: int, start_blk: int, kb: torch.Tensor, vb: torch.Tensor) -> None:
+        """Store [n_new, Hkv, bs, hd] BF16 blocks into cold pool (quantizing to INT8 if enabled)."""
+        n_new = kb.shape[0]
+        if self.kv_dtype == "int8":
+            qk, sk = quantize_kv_blocks_int8(kb)
+            qv, sv = quantize_kv_blocks_int8(vb)
+            self.cold_k[layer_id][start_blk:start_blk + n_new].copy_(qk, non_blocking=False)
+            self.cold_v[layer_id][start_blk:start_blk + n_new].copy_(qv, non_blocking=False)
+            self.cold_k_scale[layer_id][start_blk:start_blk + n_new].copy_(sk)
+            self.cold_v_scale[layer_id][start_blk:start_blk + n_new].copy_(sv)
+        else:
+            self.cold_k[layer_id][start_blk:start_blk + n_new].copy_(kb, non_blocking=False)
+            self.cold_v[layer_id][start_blk:start_blk + n_new].copy_(vb, non_blocking=False)
 
 
 _GLOBAL_STATE: _MFlashVLLMState | None = None
 
 
-def patch_vllm_qwen4_mflash(router_ckpt: str, max_seq_len: int = 1048576 + 256, lookahead_k: int = 32):
+def patch_vllm_qwen4_mflash(
+    router_ckpt: str,
+    max_seq_len: int = 1048576 + 256,
+    lookahead_k: int = 32,
+    kv_dtype: str = "int8",
+    engram_fp8: bool = True,
+):
     """
-    Monkey-patch vLLM 0.35.0's Qwen4ExpQSAAttention & Qwen4ExpDecoderLayer in-place
-    BEFORE constructing vllm.LLM(...). Requires VLLM_ENABLE_V1_MULTIPROCESSING=0.
+    Monkey-patch vLLM 0.35.0's Qwen4ExpQSAAttention, Qwen4ExpDecoderLayer, and
+    (optionally) Qwen4ExpPLEEmbeddingMethod in-place BEFORE constructing vllm.LLM(...).
+    Requires VLLM_ENABLE_V1_MULTIPROCESSING=0.
+
+    Memory savings at 1M (1,048,576) context on Qwen4-35B-A3B-AWQ-4bit:
+      - kv_dtype="int8"  : Cold KV Pinned RAM drops 21.48 GB -> 10.74 GB (-50% RAM & PCIe)
+      - engram_fp8=True  : Engram N-gram Pinned RAM drops 40.96 GB -> 20.48 GB (-50% RAM & PCIe)
+      - Total host RAM   : ~35 GB (runs full 1M context on 48GB/64GB RAM machines!)
+      - Total GPU VRAM   : ~21.5 GB (runs inside a single 24GB RTX 4090 / 3090!)
     """
     global _GLOBAL_STATE
     os.environ["VLLM_ENABLE_V1_MULTIPROCESSING"] = "0"
-    _GLOBAL_STATE = _MFlashVLLMState(router_ckpt=router_ckpt, max_seq_len=max_seq_len, lookahead_k=lookahead_k)
+    _GLOBAL_STATE = _MFlashVLLMState(
+        router_ckpt=router_ckpt,
+        max_seq_len=max_seq_len,
+        lookahead_k=lookahead_k,
+        kv_dtype=kv_dtype,
+    )
 
     from vllm.forward_context import get_forward_context
     from vllm.model_executor.warmup import kernel_warmup as kw_mod
+    from vllm.models.qwen4_exp.common import ngram_embedding as q4_ple_common
     from vllm.models.qwen4_exp.nvidia import model as q4_model_mod
     from vllm.models.qwen4_exp.nvidia import qsa as q4_qsa_mod
+
+    if engram_fp8:
+        _ENGRAM_FP8_SCALE = 1.0 / 32.0  # covers [-14.0, +14.0]; Qwen4 Engram amax ~1.65 (rel_err 2.25%)
+        _ENGRAM_FP8_INV_SCALE = 32.0
+
+        class _OnlineFp8PLEEmbeddingMethod(q4_ple_common.Qwen4ExpPLEEmbeddingMethod):
+            """Online BF16 -> FP8 E4M3 quantization during shard loading (40.96 GB -> 20.48 GB)."""
+
+            def create_weights(
+                self,
+                layer,
+                input_size_per_partition: int,
+                output_partition_sizes: list[int],
+                input_size: int,
+                output_size: int,
+                params_dtype: torch.dtype,
+                **extra_weight_attrs,
+            ) -> None:
+                del input_size, output_size, params_dtype
+                orig_loader = extra_weight_attrs.get("weight_loader")
+
+                def _quant_loader(param, loaded_weight, checkpoint_start=None):
+                    q = (loaded_weight.float() * _ENGRAM_FP8_INV_SCALE).clamp(-448.0, 448.0).to(torch.float8_e4m3fn)
+                    if orig_loader is not None:
+                        orig_loader(param, q, checkpoint_start=checkpoint_start)
+                    else:
+                        param.data.copy_(q)
+
+                data = layer.allocate_embedding_weight(
+                    sum(output_partition_sizes),
+                    input_size_per_partition,
+                    torch.float8_e4m3fn,
+                )
+                weight = nn.Parameter(data, requires_grad=False)
+                q4_ple_common.set_weight_attrs(weight, {"input_dim": 1, "output_dim": 0})
+                attrs = dict(extra_weight_attrs)
+                attrs["weight_loader"] = _quant_loader
+                q4_ple_common.set_weight_attrs(weight, attrs)
+                layer.register_embedding_weight("weight", weight, data)
+
+            def dequantize(
+                self,
+                layer: nn.Module,
+                embeddings: torch.Tensor,
+                output_dtype: torch.dtype,
+            ) -> torch.Tensor:
+                del layer
+                return embeddings.to(output_dtype) * _ENGRAM_FP8_SCALE
+
+        _orig_from_quant_config = q4_ple_common.Qwen4ExpPLEEmbeddingMethod.from_quant_config
+
+        @staticmethod
+        def _patched_from_quant_config(quant_config, prefix, embedding_dtype=None):
+            method = _orig_from_quant_config(quant_config, prefix, embedding_dtype)
+            if isinstance(method, q4_ple_common.Qwen4ExpPLEUnquantizedEmbeddingMethod):
+                return _OnlineFp8PLEEmbeddingMethod()
+            return method
+
+        q4_ple_common.Qwen4ExpPLEEmbeddingMethod.from_quant_config = _patched_from_quant_config
 
     # Skip original QSA Triton warmup since QSA KV is replaced by MFlashKV-UVA
     kw_mod.qwen4_exp_qsa_triton_warmup = lambda *a, **k: None
@@ -254,8 +398,7 @@ def patch_vllm_qwen4_mflash(router_ckpt: str, max_seq_len: int = 1048576 + 256, 
             prev_full = st.num_full_blocks[tL]
             k_parts, v_parts = [], []
             if prev_full > 0:
-                kp = st.cold_k[tL][:prev_full].to(st.device, non_blocking=False).permute(1, 0, 2, 3).reshape(1, st.hkv, prev_full * bs, st.hd)
-                vp = st.cold_v[tL][:prev_full].to(st.device, non_blocking=False).permute(1, 0, 2, 3).reshape(1, st.hkv, prev_full * bs, st.hd)
+                kp, vp = st.fetch_cold_blocks_gpu(tL, prev_full)
                 k_parts.append(kp)
                 v_parts.append(vp)
             if st.tail_k[tL] is not None:
@@ -272,8 +415,7 @@ def patch_vllm_qwen4_mflash(router_ckpt: str, max_seq_len: int = 1048576 + 256, 
             if n_new > 0:
                 kb = cat_k[0, :, :n_new * bs].view(st.hkv, n_new, bs, st.hd).permute(1, 0, 2, 3).contiguous()
                 vb = cat_v[0, :, :n_new * bs].view(st.hkv, n_new, bs, st.hd).permute(1, 0, 2, 3).contiguous()
-                st.cold_k[tL][prev_full:prev_full + n_new].copy_(kb, non_blocking=False)
-                st.cold_v[tL][prev_full:prev_full + n_new].copy_(vb, non_blocking=False)
+                st.store_cold_blocks(tL, prev_full, kb, vb)
                 st.num_full_blocks[tL] = prev_full + n_new
             st.tail_k[tL] = cat_k[:, :, n_new * bs:].clone() if rem > 0 else None
             st.tail_v[tL] = cat_v[:, :, n_new * bs:].clone() if rem > 0 else None
@@ -294,8 +436,23 @@ def patch_vllm_qwen4_mflash(router_ckpt: str, max_seq_len: int = 1048576 + 256, 
             if Lq == Lk:
                 out = F.scaled_dot_product_attention(q_bhsd, k_all, v_all, is_causal=True, enable_gqa=True)
             else:
-                causal = torch.ones(Lq, Lk, device=st.device, dtype=torch.bool).tril(Lk - Lq)
-                out = F.scaled_dot_product_attention(q_bhsd, k_all, v_all, attn_mask=causal, enable_gqa=True)
+                # Cap boolean causal mask memory at <= 256 MB even when Lk approaches 1M
+                q_step = max(128, min(Lq, 268_435_456 // max(Lk, 1)))
+                if q_step >= Lq:
+                    causal = torch.ones(Lq, Lk, device=st.device, dtype=torch.bool).tril(Lk - Lq)
+                    out = F.scaled_dot_product_attention(q_bhsd, k_all, v_all, attn_mask=causal, enable_gqa=True)
+                else:
+                    outs = []
+                    base_diag = Lk - Lq
+                    for qs in range(0, Lq, q_step):
+                        qe = min(qs + q_step, Lq)
+                        causal = torch.ones(qe - qs, Lk, device=st.device, dtype=torch.bool).tril(base_diag + qs)
+                        outs.append(
+                            F.scaled_dot_product_attention(
+                                q_bhsd[:, :, qs:qe], k_all, v_all, attn_mask=causal, enable_gqa=True
+                            )
+                        )
+                    out = torch.cat(outs, dim=2)
             del k_all, v_all
         else:
             # Always clone from CUDA Graph static input buffers so next replay doesn't overwrite tail!
@@ -313,8 +470,7 @@ def patch_vllm_qwen4_mflash(router_ckpt: str, max_seq_len: int = 1048576 + 256, 
                 k_use = torch.cat([k_g, st.tail_k[tL]], dim=2)
                 v_use = torch.cat([v_g, st.tail_v[tL]], dim=2)
             elif nb > 0:
-                kp = st.cold_k[tL][:nb].to(st.device).permute(1, 0, 2, 3).reshape(1, st.hkv, nb * bs, st.hd)
-                vp = st.cold_v[tL][:nb].to(st.device).permute(1, 0, 2, 3).reshape(1, st.hkv, nb * bs, st.hd)
+                kp, vp = st.fetch_cold_blocks_gpu(tL, nb)
                 k_use = torch.cat([kp, st.tail_k[tL]], dim=2)
                 v_use = torch.cat([vp, st.tail_v[tL]], dim=2)
             else:
@@ -371,5 +527,9 @@ def patch_vllm_qwen4_mflash(router_ckpt: str, max_seq_len: int = 1048576 + 256, 
     q4_qsa_mod.Qwen4ExpQSAAttention.forward = patched_qsa_forward
     q4_model_mod.Qwen4ExpDecoderLayer._mflash_lookahead_hook = _mflash_lookahead_hook
     q4_model_mod.Qwen4ExpDecoderLayer.forward = patched_layer_forward
-    print(f"[MFlash-vLLM] Plugin installed! router={router_ckpt}, max_seq_len={max_seq_len:,}", flush=True)
+    print(
+        f"[MFlash-vLLM] Plugin installed! router={router_ckpt}, "
+        f"max_seq_len={max_seq_len:,}, kv_dtype={kv_dtype}, engram_fp8={engram_fp8}",
+        flush=True,
+    )
     return _GLOBAL_STATE

@@ -6,7 +6,7 @@
 
 | 方案 | 最低显卡要求 | 实测稳态显存 | 实测速度 | 适用场景 |
 |---|---|---|---|---|
-| **方案 A：`vLLM × MFlashKV-UVA`（默认首选）** | 单张 **24GB**（RTX 4090 24G / 3090） | **`21.18 GB`**（严格 24GB 限额通过） | **`150–162 tok/s`** Decode / **`8,323 tok/s`** Prefill | **单张 24GB 显卡极速跑 35B 长上下文（既省显存又极快）** |
+| **方案 A：`vLLM × MFlashKV-UVA`（默认首选，1M 实测）** | 单张 **24GB**（RTX 4090 24G / 3090）+ **64GB RAM** | **`21.16–21.49 GB`**（CPU 内存 `44.9 GiB`，峰值 `49.4 GiB`） | **短文 `107–162 tok/s` / 满载 1M `40.6 tok/s`** | **单张 24GB 显卡 + 64GB 内存跑满 35B 1M 上下文** |
 | **方案 B：vLLM 原生 `HiSparse`（对比对照）** | 单张 **48GB**（24G/32G 均 OOM） | `~41.1 GiB`（20G 主干 + 20G KV/Indexer） | `97–114 tok/s` Decode / `11,183 tok/s` Prefill | 48GB 显卡高并发多请求服务 |
 | **方案 C：纯 PyTorch MFlashKV-UVA（无 vLLM）** | 单张 **24GB** | **`20.67 GB`**（1M 索引仅 `0.36 GB`） | `16.5 tok/s`（融合 Triton AWQ4 + FLA） | 零 vLLM 依赖、路由算法研究与调试 |
 
@@ -18,9 +18,9 @@
 - **GPU 显存**：
   - **推理**：方案 A（`vLLM × MFlashKV-UVA`）与方案 C 均仅需 **单张 24 GB GPU**（实测在 48GB 卡上用 `--gpu-mem-util 0.51` 强行卡死 24.16 GiB 上限，实际仅占 **`21.18 GB`**）。
   - **训练路由器（可选）**：若需自行复现 Stage 1 `qwen4_router.pth`，峰值显存 `25.85 GB`（32GB/48GB 显卡均可）。
-- **CPU 系统内存（重要！）**：
-  - `Qwen4-35B-A3B` 的 20.5B **Engram N-gram 词表**保留 BF16 常驻 CPU 内存，约占 **41 GB RAM**；
-  - `MFlashKV-UVA` 的 CPU 锁页 KV 冷库开销：**256K 上下文仅占 `5.37 GB` RAM**（64 GB 内存机器稳跑），**1M 上下文占 `21.48 GB` RAM**（建议 **≥ 96 GB RAM** 物理内存/容器限额）。
+- **CPU 系统内存（重要！）**：**64 GB RAM 即可跑满 1M 上下文**！
+  - 默认开启 **Engram 加载期在线 FP8 E4M3 量化**（`40.96 GB → 20.48 GB`）与 **Per-Block INT8 锁页冷库**（1M `21.48 GB → 10.74 GB`）；
+  - 1M 实测进程常驻仅 **`44.9 GiB`**（峰值 `49.4 GiB`）；如需回退 BF16，可传入 `--kv-dtype bf16 --no-engram-fp8`（建议 96GB+ RAM）。
   - 确保 `ulimit -l` 为 `unlimited`（允许锁定内存页）。
 - **磁盘空间**：至少 **70 GB** 可用空间（权重总计 63.9 GB）。
 
