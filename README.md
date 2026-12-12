@@ -5,10 +5,10 @@
 [![vLLM](https://img.shields.io/badge/vLLM-0.35%2B-orange.svg)](https://github.com/vllm-project/vllm)
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
 
-面向超长上下文推理的**两层前瞻块稀疏注意力与 Triton UVA 内存卸载框架**，支持在单张 24GB 显存 GPU 上高效运行 35B 规模模型的 256K 至 1M 上下文。
+面向超长上下文推理的**跨层预测块稀疏注意力与 Triton UVA 内存卸载框架**，支持在单张 24GB 显存 GPU 上高效运行 35B 规模模型的 256K 至 1M 上下文。
 
 本项目提供两套开箱即用的能力：
-- **vLLM 与 MFlashKV-UVA 融合引擎**：面向 `Qwen4-35B-A3B` 混合 MoE 架构，完整保留 vLLM 的 Marlin INT4、FLA GDN 与 Breakable CUDA Graph 高性能主干，将原本需要约 20 GB 显存的 QSA KV 与索引热池替换为 47.4 MB 外挂前瞻路由器及 CPU 锁页冷库，在 24GB 显存预算内实现 114 至 162 tok/s 的生成吞吐。
+- **vLLM 与 MFlashKV-UVA 融合引擎**：面向 `Qwen4-35B-A3B` 混合 MoE 架构，完整保留 vLLM 的 Marlin INT4、FLA GDN 与 Breakable CUDA Graph 高性能主干，将原本需要约 20 GB 显存的 QSA KV 与索引热池替换为 47.4 MB 外挂预测路由器及 CPU 锁页冷库，在 24GB 显存预算内实现 114 至 162 tok/s 的生成吞吐。
 - **通用密集架构适配包**：支持 `Qwen2`、`Llama-3`、`Mistral` 等标准 safetensors 模型，冻结原始权重，仅需约 2 分钟无监督蒸馏一个约 45 MB 的路由器，即可解锁 128K 至 1M 上下文推理。
 
 ---
@@ -25,11 +25,11 @@
 | **vLLM 与 MFlashKV-UVA 融合版** | **256K 实测，支持 1M** | **单张 24GB GPU** | **21.18 GB** | **114–162 tok/s** | **8,322 tok/s** | **3/3 要素精确命中，耗时 5.77s** | **全部命中，耗时 3.93s** |
 
 - **256K 与 1M 显存与内存说明**：本次融合版实测受测试容器 64GB 主机内存上限约束，冷库配置为 `256K`，占用 `5.37 GB` 锁页内存，GPU 稳态实占 `21.18 GB`；vLLM 引擎上报 GPU 侧可用状态容量达 456 万 tokens。在 1M 上下文实测中，全部 10 层 Attention 的 GPU 块级索引仅增加 `0.36 GB` 显存，相比全显存 KV 节省 `98.3%`，总显存依然稳定在 `21.5 GB` 以内；在 96GB 及以上主机内存环境传入 `--max-model-len 1048576` 即可开启完整 1M 锁页冷库，冷库占用 `21.48 GB` 主机内存。
-- **检索精度与零样本跨语言泛化**：前瞻路由器仅在英文语料上通过 40 步无监督蒸馏完成训练，耗时约 13 分钟，全部 10 个 Attention 层 Top-32 命中率稳定达到 `1.000`，在 35K 中文长文档多要素提取与 32K 四键英文 NIAH 任务中均实现精准命中。
+- **检索精度与零样本跨语言泛化**：跨层预测路由器仅在英文语料上通过 40 步无监督蒸馏完成训练，耗时约 13 分钟，全部 10 个 Attention 层 Top-32 命中率稳定达到 `1.000`，在 35K 中文长文档多要素提取与 32K 四键英文 NIAH 任务中均实现精准命中。
 
 ### 2. 通用密集架构长上下文实测
 
-在单张 RTX 4080 SUPER 上以 `Qwen2.5-0.5B-Instruct` 为基准，每层仅取 2 个 Sink 块、4 个 Local 块与 32 个前瞻块，共计 38 块。在 1M 上下文下仅需读取 `0.06%` 的历史 KV：
+在单张 RTX 4080 SUPER 上以 `Qwen2.5-0.5B-Instruct` 为基准，每层仅取 2 个 Sink 块、4 个 Local 块与 32 个预测块，共计 38 块。在 1M 上下文下仅需读取 `0.06%` 的历史 KV：
 
 | 上下文长度 | 推理方案 | 稳态总显存 | KV 与索引显存增量 | CPU 冷库占用 | Decode 速度 | 相对原版收益 |
 |---|---|---|---|---|---|---|
@@ -64,7 +64,7 @@ flowchart LR
     end
 ```
 
-1. **两层前瞻预测与 Pre-RoPE 块级索引**：
+1. **跨层提前预测与 Pre-RoPE 块级索引**：
    - 全量 KV Cache 按 `block_size=16` 驻留于 CPU 锁页内存，GPU 仅保存基于未施加 RoPE 之前的 Key 与 Value 构建的块级语义索引，消除高频位置相位旋转带来的长度外推退化。
    - 在 Decode 阶段，利用第 $L-2$ 层输出隐藏态提前预测第 $L$ 层所需的 Top-32 远端块，拼接 2 个 Sink 块与 4 个 Local 块后在独立流上异步预取，将 PCIe 通信完全隐藏进 $L-2$ 后半段与 $L-1$ 层的计算窗口。
 2. **零 CPU 同步的 Triton UVA 直取内核**：
@@ -80,7 +80,7 @@ flowchart LR
 
 ### 方案一：Qwen4-35B-A3B 与 vLLM 融合生产版
 
-只需下载一个 4-bit 量化主干权重与一个 47.4 MB 的前瞻路由器权重，即可在单张 24GB 及以上显存的 GPU 上开箱运行。更详尽的部署细节见 [`docs/QWEN4_35B_GUIDE.md`](docs/QWEN4_35B_GUIDE.md)。
+只需下载一个 4-bit 量化主干权重与一个 47.4 MB 的预测路由器权重，即可在单张 24GB 及以上显存的 GPU 上开箱运行。更详尽的部署细节见 [`docs/QWEN4_35B_GUIDE.md`](docs/QWEN4_35B_GUIDE.md)。
 
 #### 1. 硬件要求
 - **GPU**：单张 24GB 及以上显存的 NVIDIA GPU，支持 CUDA 12.8 及以上版本。
@@ -198,7 +198,7 @@ python scripts/chat.py \
 ```text
 mflashkv/
 ├── mflashkv/                  # 核心 Python 包
-│   ├── router.py              # Pre-RoPE 块级索引、多头前瞻路由器与 grad_kv 蒸馏损失
+│   ├── router.py              # Pre-RoPE 块级索引、多头跨层预测路由器与 grad_kv 蒸馏损失
 │   ├── uva_kernel.py          # 零 CPU 同步 Triton UVA 直取核函数
 │   ├── vllm_qwen4_plugin.py   # vLLM 0.35 与 MFlashKV-UVA 融合插件
 │   ├── model.py               # 通用 Qwen2、Llama-3 与 Mistral 模型适配器

@@ -2,7 +2,7 @@
 
 本指南提供 **`Qwen4-35B-A3B`**（56B 总参数 / 35B MoE 主干 / 3B 激活）在单张消费级显卡上运行超长上下文的完整方案。
 
-核心突破是 **`vLLM 0.35.0 × MFlashKV-UVA` 融合插件（`mflashkv/vllm_qwen4_plugin.py`）**：保留 vLLM 全部 Marlin INT4 + FLA GDN + Breakable CUDA Graph 极速主干，同时将 vLLM 原生 10 层 QSA Attention 与 20 份 QSA Indexer 显存热池（1M 需占 ~20 GB 显存）替换为我们自研的 **47.4 MB 两层前瞻路由器 + 100% Triton UVA CPU 锁页冷库**，同时实现 **24GB 显存可装下 + 150 tok/s 极速生成**。
+核心突破是 **`vLLM 0.35.0 × MFlashKV-UVA` 融合插件（`mflashkv/vllm_qwen4_plugin.py`）**：保留 vLLM 全部 Marlin INT4 + FLA GDN + Breakable CUDA Graph 极速主干，同时将 vLLM 原生 10 层 QSA Attention 与 20 份 QSA Indexer 显存热池（1M 需占 ~20 GB 显存）替换为我们自研的 **47.4 MB 跨层预测路由器 + 100% Triton UVA CPU 锁页冷库**，同时实现 **24GB 显存可装下 + 150 tok/s 极速生成**。
 
 | 方案 | 最低显卡要求 | 实测稳态显存 | 实测速度 | 适用场景 |
 |---|---|---|---|---|
@@ -47,7 +47,7 @@ modelscope download \
     --max-workers 16
 ```
 
-### 2. 下载对应的 47.4 MB 前瞻路由器权重
+### 2. 下载对应的 47.4 MB 跨层预测路由器权重
 
 从本仓库 GitHub Releases 下载预训练好的 **`qwen4_router.pth`**（仅 **47.4 MB**），放至 `checkpoints/qwen4_35b_s1/qwen4_router.pth`（也可按第四节 13 分钟自行从零复现训练）。
 
