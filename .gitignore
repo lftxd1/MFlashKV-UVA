@@ -1,0 +1,24 @@
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+build/
+dist/
+*.egg-info/
+
+# Checkpoints, weights & experiment outputs
+checkpoints/
+results/
+*.pth
+*.pt
+*.bin
+*.safetensors
+*.log
+*.json.bak
+
+# OS / IDE
+.DS_Store
+.vscode/
+.idea/
+archive/
