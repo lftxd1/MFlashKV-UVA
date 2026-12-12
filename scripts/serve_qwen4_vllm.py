@@ -124,12 +124,30 @@ def run_serve(args, view_dir: Path):
     ]
 
     if args.backend == "mflash_uva":
-        install_mflash_plugin_if_needed(args)
-        base_args += ["--compilation-config", '{"cudagraph_mode":"PIECEWISE"}']
+        import json
+        ckpt = Path(args.router_ckpt).resolve()
+        if not ckpt.exists():
+            raise FileNotFoundError(
+                f"MFlashKV router checkpoint not found: {ckpt}\n"
+                "Download qwen4_router.pth (47.4 MB) or train it via scripts/train_qwen4_router.py."
+            )
+        env = os.environ.copy()
+        hook_dir = str(REPO_ROOT / "mflashkv" / "_vllm_hook")
+        old_pp = env.get("PYTHONPATH", "")
+        env["PYTHONPATH"] = os.pathsep.join([p for p in [hook_dir, str(REPO_ROOT), old_pp] if p])
+        env["MFLASH_VLLM_CFG"] = json.dumps({
+            "router_ckpt": str(ckpt),
+            "max_seq_len": args.max_model_len,
+            "lookahead_k": args.lookahead_k,
+            "kv_dtype": args.kv_dtype,
+            "engram_fp8": not args.no_engram_fp8,
+        })
+        base_args += [
+            "--compilation-config", '{"cudagraph_mode":"PIECEWISE"}',
+            "--no-enable-prefix-caching",
+        ]
         print("[vLLM × MFlashKV-UVA] Launching OpenAI API server:", " ".join(base_args), flush=True)
-        sys.argv = base_args
-        from vllm.entrypoints.cli.main import main as vllm_cli_main
-        vllm_cli_main()
+        os.execvpe(base_args[0], base_args, env)
     else:
         kv_transfer_json = (
             f'{{"kv_connector":"HiSparseConnector","kv_role":"kv_both",'
