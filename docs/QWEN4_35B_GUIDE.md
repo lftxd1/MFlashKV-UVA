@@ -6,7 +6,7 @@
 
 | 方案 | 最低显卡要求 | 实测稳态显存 | 实测速度 | 适用场景 |
 |---|---|---|---|---|
-| **方案 A：`vLLM × MFlashKV-UVA`（默认首选，1M 实测）** | 单张 **24GB**（RTX 4090 24G / 3090）+ **64GB RAM** | **`21.16–21.49 GB`**（CPU 内存 `44.9 GiB`，峰值 `49.4 GiB`） | **短文 `107–162 tok/s` / 满载 1M `40.6 tok/s`** | **单张 24GB 显卡 + 64GB 内存跑满 35B 1M 上下文** |
+| **方案 A：`vLLM × MFlashKV-UVA`（默认首选，1M 实测）** | 单张 **24GB**（RTX 4090 24G / 3090）+ **64GB RAM** | **`21.16–21.50 GB`**（CPU 内存 `44.9 GiB`，峰值 `49.4 GiB`） | **短文 `107–162 tok/s` / 满载 1M 纯 Decode `88.8 tok/s`** | **单张 24GB 显卡 + 64GB 内存跑满 35B 1M 上下文** |
 | **方案 B：vLLM 原生 `HiSparse`（对比对照）** | 单张 **48GB**（24G/32G 均 OOM） | `~41.1 GiB`（20G 主干 + 20G KV/Indexer） | `97–114 tok/s` Decode / `11,183 tok/s` Prefill | 48GB 显卡高并发多请求服务 |
 | **方案 C：纯 PyTorch MFlashKV-UVA（无 vLLM）** | 单张 **24GB** | **`20.67 GB`**（1M 索引仅 `0.36 GB`） | `16.5 tok/s`（融合 Triton AWQ4 + FLA） | 零 vLLM 依赖、路由算法研究与调试 |
 
